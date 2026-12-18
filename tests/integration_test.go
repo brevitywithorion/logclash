@@ -467,3 +467,69 @@ func TestReadmeExamples(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONUncheckedByReason(t *testing.T) {
+	t.Run("counts match unchecked entries", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/t\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := `package main
+
+import "log/slog"
+
+func f(k string, v any) {
+	slog.Info("ok", "id", 1)
+	slog.Info("a", k, 1)
+	slog.Info("b", "x", v)
+	slog.Info("c", "y", v)
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := runTool(t, "-json", "-C", dir)
+		if r.code != 0 {
+			t.Fatalf("logclash -json: exit %d: %s", r.code, r.stderr)
+		}
+		var out struct {
+			Unchecked []struct {
+				Pos  string `json:"pos"`
+				Text string `json:"text"`
+			} `json:"unchecked"`
+			UncheckedByReason map[string]int `json:"unchecked_by_reason"`
+		}
+		if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+			t.Fatalf("bad JSON: %v\n%s", err, r.stdout)
+		}
+		if len(out.Unchecked) == 0 {
+			t.Fatalf("expected unchecked entries, got none")
+		}
+		want := map[string]int{}
+		for _, u := range out.Unchecked {
+			want[u.Text]++
+		}
+		if len(out.UncheckedByReason) != len(want) {
+			t.Fatalf("unchecked_by_reason = %v, want %v", out.UncheckedByReason, want)
+		}
+		for reason, n := range want {
+			if out.UncheckedByReason[reason] != n {
+				t.Errorf("unchecked_by_reason[%q] = %d, want %d", reason, out.UncheckedByReason[reason], n)
+			}
+		}
+	})
+
+	t.Run("empty map when nothing is unchecked", func(t *testing.T) {
+		r := runTool(t, "-json", "-C", "../examples/clean")
+		if r.code != 0 {
+			t.Fatalf("logclash -json clean: exit %d: %s", r.code, r.stderr)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(r.stdout), &raw); err != nil {
+			t.Fatalf("bad JSON: %v\n%s", err, r.stdout)
+		}
+		if string(raw["unchecked_by_reason"]) != "{}" {
+			t.Fatalf("unchecked_by_reason = %s, want {}", raw["unchecked_by_reason"])
+		}
+	})
+}

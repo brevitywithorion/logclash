@@ -1679,12 +1679,13 @@ type jsonFinding struct {
 }
 
 type jsonResult struct {
-	Packages  int            `json:"packages"`
-	Calls     map[string]int `json:"calls"`
-	Typed     int            `json:"typed_values"`
-	Wrappers  []string       `json:"wrappers"`
-	Findings  []jsonFinding  `json:"findings"`
-	Unchecked []jsonPlace    `json:"unchecked"`
+	Packages          int            `json:"packages"`
+	Calls             map[string]int `json:"calls"`
+	Typed             int            `json:"typed_values"`
+	Wrappers          []string       `json:"wrappers"`
+	Findings          []jsonFinding  `json:"findings"`
+	Unchecked         []jsonPlace    `json:"unchecked"`
+	UncheckedByReason map[string]int `json:"unchecked_by_reason"`
 }
 
 func reportJSON(w io.Writer, r *result, findings []finding) error {
@@ -1695,7 +1696,7 @@ func reportJSON(w io.Writer, r *result, findings []finding) error {
 		}
 		return jsonPlace{Pos: r.rel(o.pos), Text: o.text, Note: note, Of: o.parent}
 	}
-	out := jsonResult{Packages: r.packages, Calls: r.calls, Typed: countTyped(r.occs), Wrappers: r.wrappers, Findings: []jsonFinding{}, Unchecked: []jsonPlace{}}
+	out := jsonResult{Packages: r.packages, Calls: r.calls, Typed: countTyped(r.occs), Wrappers: r.wrappers, Findings: []jsonFinding{}, Unchecked: []jsonPlace{}, UncheckedByReason: map[string]int{}}
 	if out.Wrappers == nil {
 		out.Wrappers = []string{}
 	}
@@ -1720,6 +1721,7 @@ func reportJSON(w io.Writer, r *result, findings []finding) error {
 	}
 	for _, u := range r.unchecked {
 		out.Unchecked = append(out.Unchecked, jsonPlace{Pos: r.rel(u.pos), Text: u.reason})
+		out.UncheckedByReason[u.reason]++
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
