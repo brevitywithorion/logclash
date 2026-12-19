@@ -152,6 +152,10 @@ func TestZapKindsMatchRealOutput(t *testing.T) {
 	compareKinds(t, "testdata/zapkinds", []string{"any_iface"}, "level", "msg")
 }
 
+func TestLogrusKindsMatchRealOutput(t *testing.T) {
+	compareKinds(t, "testdata/logruskinds", []string{"raw", "anyiface"}, "time", "level", "msg")
+}
+
 func TestFindClashesDottedAndGroups(t *testing.T) {
 	occs := []occurrence{
 		{path: "http.status", kind: kNumber},
@@ -189,5 +193,86 @@ func TestRunFlags(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("bad flag printed to stdout: %q", out.String())
+	}
+}
+
+func TestLogrusClashesAndUnchecked(t *testing.T) {
+	dir := t.TempDir()
+	modData, err := os.ReadFile(filepath.Join("testdata", "logruskinds", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), modData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	absVendor, err := filepath.Abs(filepath.Join("testdata", "logruskinds", "vendor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(absVendor, filepath.Join(dir, "vendor")); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+import (
+	"errors"
+
+	"github.com/sirupsen/logrus"
+)
+
+func logViaInterface(fl logrus.FieldLogger) {
+	fl.WithField("status", "ok").Info("iface")
+}
+
+func main() {
+	log := logrus.New()
+	log.WithField("status", 200).Info("num")
+	logViaInterface(log)
+
+	log.WithFields(logrus.Fields{
+		"msg": "custom",
+	}).Info("builtin")
+
+	log.WithError(errors.New("boom")).Info("err")
+	log.WithField("error", 500).Info("errclash")
+
+	dynKey := "k"
+	log.WithField(dynKey, 1).Info("dyn")
+	fields := logrus.Fields{"a": 1}
+	log.WithFields(fields).Info("varfields")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOFLAGS", "-mod=vendor")
+	res, err := analyze(dir, "", []string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings := findClashes(res.occs)
+	var got []string
+	for _, f := range findings {
+		p := f.path
+		if f.builtin {
+			p += " (builtin)"
+		}
+		got = append(got, p)
+	}
+	sort.Strings(got)
+	want := []string{"error", "msg (builtin)", "status"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	if len(res.unchecked) != 2 {
+		t.Fatalf("unchecked = %d, want 2: %+v", len(res.unchecked), res.unchecked)
+	}
+	var out bytes.Buffer
+	report(&out, dir, res, findings, true)
+	if !strings.Contains(out.String(), "logrus's JSONFormatter") {
+		t.Errorf("report missing logrus builtin message:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "logrus call") {
+		t.Errorf("report missing logrus call count:\n%s", out.String())
 	}
 }

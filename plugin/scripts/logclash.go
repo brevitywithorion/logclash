@@ -6,7 +6,7 @@
 // disagree.
 //
 // It reads Go source with go/types, through `go list -export`, and supports
-// log/slog and go.uber.org/zap, including wrapper functions that pass their
+// log/slog, go.uber.org/zap and github.com/sirupsen/logrus, including wrapper functions that pass their
 // variadic arguments on to them. It uses only the standard library.
 //
 // Packages that don't build, patterns that match nothing, and code with no
@@ -68,7 +68,7 @@ type occurrence struct {
 	path   string // dotted key path, groups and namespaces included
 	kind   Kind
 	pos    token.Position
-	lib    string // "slog" or "zap"
+	lib    string // "slog", "zap" or "logrus"
 	text   string // short source text
 	note   string // extra detail, such as a zap encoder assumption
 	parent string // set when this occurrence only makes path an object: the child path
@@ -93,11 +93,15 @@ const (
 	formSlogAttrs
 	formZapFields
 	formSugarKV
+	formLogrusField
+	formLogrusFields
+	formLogrusError
 )
 
 const (
-	slogPkg = "log/slog"
-	zapPkg  = "go.uber.org/zap"
+	slogPkg   = "log/slog"
+	zapPkg    = "go.uber.org/zap"
+	logrusPkg = "github.com/sirupsen/logrus"
 )
 
 // builtinSpecs lists the log calls logclash understands, by types.Func.FullName.
@@ -126,12 +130,25 @@ func init() {
 	builtinSpecs["(*"+zapPkg+".Logger).With"] = callSpec{form: formZapFields, start: 0, lib: "zap"}
 	builtinSpecs["(*"+zapPkg+".SugaredLogger).Logw"] = callSpec{form: formSugarKV, start: 2, lib: "zap"}
 	builtinSpecs["(*"+zapPkg+".SugaredLogger).With"] = callSpec{form: formSugarKV, start: 0, lib: "zap"}
+
+	for _, recv := range []string{
+		logrusPkg + ".",
+		"(*" + logrusPkg + ".Logger).",
+		"(*" + logrusPkg + ".Entry).",
+		"(" + logrusPkg + ".FieldLogger).",
+		"(" + logrusPkg + ".Ext1FieldLogger).",
+	} {
+		builtinSpecs[recv+"WithField"] = callSpec{form: formLogrusField, start: 0, lib: "logrus"}
+		builtinSpecs[recv+"WithFields"] = callSpec{form: formLogrusFields, start: 0, lib: "logrus"}
+		builtinSpecs[recv+"WithError"] = callSpec{form: formLogrusError, start: 0, lib: "logrus"}
+	}
 }
 
 // Keys the default handlers and encoders write themselves.
 var builtinKeys = map[string]map[string]bool{
-	"slog": {"time": true, "level": true, "msg": true, "source": true},
-	"zap":  {"ts": true, "level": true, "msg": true, "caller": true, "stacktrace": true, "logger": true},
+	"slog":   {"time": true, "level": true, "msg": true, "source": true},
+	"zap":    {"ts": true, "level": true, "msg": true, "caller": true, "stacktrace": true, "logger": true},
+	"logrus": {"time": true, "level": true, "msg": true, "func": true, "file": true},
 }
 
 type refusal struct{ msg string }
@@ -155,7 +172,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: logclash [-fail] [-v] [-json] [-C dir] [-tags tags] [packages]")
-		fmt.Fprintln(stderr, "Finds log keys logged with different JSON types (log/slog and go.uber.org/zap).")
+		fmt.Fprintln(stderr, "Finds log keys logged with different JSON types (log/slog, go.uber.org/zap and logrus).")
 		fmt.Fprintln(stderr, "packages defaults to ./... . Exit codes: 0 done, 1 findings with -fail, 2 nothing could be checked.")
 		fs.PrintDefaults()
 	}
@@ -367,7 +384,7 @@ func analyze(dir, tags string, patterns []string) (*result, error) {
 		a.walk(cp)
 	}
 	if totalCalls(a.calls) == 0 {
-		return nil, refuse("found no log/slog or go.uber.org/zap log calls in %d package(s), so there was nothing to compare", len(checked))
+		return nil, refuse("found no log/slog, go.uber.org/zap or logrus log calls in %d package(s), so there was nothing to compare", len(checked))
 	}
 	sort.Strings(a.wrappers)
 	return &result{
@@ -819,6 +836,12 @@ func (a *analyzer) walk(cp *checkedPackage) {
 				a.zapFields(args, prefix, via)
 			case formSugarKV:
 				a.sugarKV(args, prefix, via)
+			case formLogrusField:
+				a.logrusField(args, prefix, via)
+			case formLogrusFields:
+				a.logrusFields(args, prefix, via)
+			case formLogrusError:
+				a.logrusError(args, prefix, via)
 			}
 			return true
 		})
@@ -1030,6 +1053,12 @@ func jsonKind(t types.Type, elem bool) (Kind, string) {
 	}
 	if _, ok := t.Underlying().(*types.Interface); ok {
 		return kUnknown, "interface type, decided at run time"
+	}
+	if isNamed(t, "time", "Time") {
+		return kString, ""
+	}
+	if p, ok := t.(*types.Pointer); ok && isNamed(p.Elem(), "time", "Time") {
+		return kString, ""
 	}
 	if hasMethod(mt, "MarshalJSON") {
 		return kUnknown, "MarshalJSON method"
@@ -1424,6 +1453,85 @@ func zapAnyKind(t types.Type) (Kind, string) {
 	return jsonKind(t, false)
 }
 
+// logrusField reads logrus.WithField(key, value).
+func (a *analyzer) logrusField(args []ast.Expr, prefix, via string) {
+	if len(args) != 2 {
+		return
+	}
+	key, isConst := constString(a.cur.info, args[0])
+	if !isConst {
+		a.skip(args[0].Pos(), "key is not a constant string")
+		return
+	}
+	a.logrusValue(args[0].Pos(), join(prefix, key), key, prefix, args[1], via, fmt.Sprintf("%q, %s", key, a.exprText(args[1])))
+}
+
+// logrusFields reads logrus.WithFields(logrus.Fields{...}).
+func (a *analyzer) logrusFields(args []ast.Expr, prefix, via string) {
+	if len(args) != 1 {
+		return
+	}
+	lit, ok := ast.Unparen(args[0]).(*ast.CompositeLit)
+	if !ok {
+		a.skip(args[0].Pos(), "logrus.Fields built elsewhere")
+		return
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, isConst := constString(a.cur.info, kv.Key)
+		if !isConst {
+			a.skip(kv.Key.Pos(), "key is not a constant string")
+			continue
+		}
+		a.logrusValue(kv.Key.Pos(), join(prefix, key), key, prefix, kv.Value, via, fmt.Sprintf("%q: %s", key, a.exprText(kv.Value)))
+	}
+}
+
+// logrusError reads logrus.WithError(err), which logs under the "error" key.
+func (a *analyzer) logrusError(args []ast.Expr, prefix, via string) {
+	if len(args) != 1 {
+		return
+	}
+	a.add(occurrence{
+		path: join(prefix, "error"),
+		kind: kString,
+		pos:  a.pos(args[0].Pos()),
+		lib:  "logrus",
+		text: via + ": WithError(" + a.exprText(args[0]) + ")",
+		note: "error, logged as its message",
+	})
+}
+
+func (a *analyzer) logrusValue(pos token.Pos, path, key, prefix string, val ast.Expr, via, text string) {
+	if prefix == "" && builtinKeys["logrus"][key] {
+		a.add(occurrence{path: path, kind: kUnknown, pos: a.pos(pos), lib: "logrus", text: via + ": " + text, note: "builtin"})
+	}
+	t := a.typeOf(val)
+	k, note := logrusKind(t)
+	if k == kUnknown {
+		a.skip(val.Pos(), "value of type "+a.typeText(t)+" ("+note+")")
+		return
+	}
+	a.add(occurrence{path: path, kind: k, pos: a.pos(pos), lib: "logrus", text: via + ": " + text + " (" + a.typeText(t) + ")", note: note})
+}
+
+// logrusKind returns the kind logrus's JSONFormatter writes for a value of
+// type t. JSONFormatter converts error values to strings via Error(), then
+// encodes everything else with encoding/json.
+func logrusKind(t types.Type) (Kind, string) {
+	if t == nil {
+		return kUnknown, "no type information"
+	}
+	t = types.Unalias(t)
+	if hasMethod(t, "Error") {
+		return kString, "error, logged as its message"
+	}
+	return jsonKind(t, false)
+}
+
 // finding is one key path logged with more than one kind, or a key the
 // handler writes itself.
 type finding struct {
@@ -1502,13 +1610,13 @@ func report(w io.Writer, label string, r *result, findings []finding, verbose bo
 		}
 	}
 	var libs []string
-	for _, lib := range []string{"slog", "zap"} {
+	for _, lib := range []string{"slog", "zap", "logrus"} {
 		if n := r.calls[lib]; n > 0 {
 			libs = append(libs, plural(n, lib+" call", lib+" calls"))
 		}
 	}
 	fmt.Fprintf(w, "logclash: %s\n", label)
-	fmt.Fprintf(w, "  %s, %s, %s under %s\n", plural(r.packages, "package", "packages"), strings.Join(libs, " and "),
+	fmt.Fprintf(w, "  %s, %s, %s under %s\n", plural(r.packages, "package", "packages"), joinAnd(libs),
 		plural(countTyped(r.occs), "typed value", "typed values"), plural(len(keys), "key", "keys"))
 	if len(r.wrappers) > 0 {
 		fmt.Fprintf(w, "  wrappers followed: %s\n", strings.Join(r.wrappers, ", "))
@@ -1568,15 +1676,21 @@ func printFinding(w io.Writer, r *result, f finding) {
 			places = fmt.Sprintf("%d places", len(occ))
 		}
 		writer := "log/slog's handlers"
-		if f.lib == "zap" {
+		switch f.lib {
+		case "zap":
 			writer = "zap's JSON encoder"
+		case "logrus":
+			writer = "logrus's JSONFormatter"
 		}
 		fmt.Fprintf(w, "%q is written by %s and also logged by hand in %s\n", f.path, writer, places)
 		printOccs(w, r, "", occ)
-		if f.lib == "slog" {
+		switch f.lib {
+		case "slog":
 			fmt.Fprintf(w, "  With the default slog handlers the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with slog.Group.\n", f.path)
-		} else {
+		case "zap":
 			fmt.Fprintf(w, "  With zap's production encoder config the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with zap.Namespace or zap.Dict.\n", f.path)
+		case "logrus":
+			fmt.Fprintf(w, "  With logrus's default JSONFormatter the key is renamed to \"fields.%s\" to avoid colliding with the logger's own %q key. Rename the key so it isn't silently moved.\n", f.path, f.path)
 		}
 		return
 	}
