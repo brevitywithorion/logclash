@@ -152,6 +152,10 @@ func TestZapKindsMatchRealOutput(t *testing.T) {
 	compareKinds(t, "testdata/zapkinds", []string{"any_iface"}, "level", "msg")
 }
 
+func TestLogrKindsMatchRealOutput(t *testing.T) {
+	compareKinds(t, "testdata/logrkinds", []string{"k_iface", "k_marshaler"}, "level", "msg")
+}
+
 func TestFindClashesDottedAndGroups(t *testing.T) {
 	occs := []occurrence{
 		{path: "http.status", kind: kNumber},
@@ -189,5 +193,88 @@ func TestRunFlags(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("bad flag printed to stdout: %q", out.String())
+	}
+}
+
+func TestLogrClashesAndWrappers(t *testing.T) {
+	dir := t.TempDir()
+	modData, err := os.ReadFile(filepath.Join("testdata", "logrkinds", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), modData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	absVendor, err := filepath.Abs(filepath.Join("testdata", "logrkinds", "vendor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(absVendor, filepath.Join(dir, "vendor")); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+import (
+	"errors"
+
+	"github.com/go-logr/logr"
+)
+
+func logInfo(l logr.Logger, msg string, kv ...any) {
+	l.Info(msg, kv...)
+}
+
+func main() {
+	var log logr.Logger
+	log.Info("first", "status", 200)
+	logInfo(log, "wrapped", "status", "ok")
+
+	log.WithValues("msg", "custom").Info("builtin")
+
+	log.Error(errors.New("boom"), "failed")
+	log.Info("errclash", "error", 500)
+
+	log.Error(nil, "no-err", "ok", true)
+
+	dynKey := "k"
+	log.Info("dyn", dynKey, 1)
+	log.Info("odd", "lone_key")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOFLAGS", "-mod=vendor")
+	res, err := analyze(dir, "", []string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings := findClashes(res.occs)
+	var got []string
+	for _, f := range findings {
+		p := f.path
+		if f.builtin {
+			p += " (builtin)"
+		}
+		got = append(got, p)
+	}
+	sort.Strings(got)
+	want := []string{"error", "msg (builtin)", "status"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	if len(res.unchecked) != 2 {
+		t.Fatalf("unchecked = %d, want 2: %+v", len(res.unchecked), res.unchecked)
+	}
+	if len(res.wrappers) != 1 || res.wrappers[0] != "main.logInfo (logr)" {
+		t.Fatalf("wrappers = %v, want [main.logInfo (logr)]", res.wrappers)
+	}
+	var out bytes.Buffer
+	report(&out, dir, res, findings, true)
+	if !strings.Contains(out.String(), "zap's JSON encoder (via zapr)") {
+		t.Errorf("report missing logr builtin message:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "logr call") {
+		t.Errorf("report missing logr call count:\n%s", out.String())
 	}
 }

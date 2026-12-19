@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/GillMacedo/logclash/actions/workflows/ci.yml/badge.svg)](https://github.com/GillMacedo/logclash/actions/workflows/ci.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**A Claude Code skill and Go CLI for Go teams whose JSON logs go to Elasticsearch, OpenSearch or another store that fixes a field's type from the first value it sees. `logclash` reads your Go source with `go/types` and finds every key that `log/slog` or `go.uber.org/zap` code logs as a string in one place and a number, bool or object in another, every key that is both a value and the parent of a dotted or grouped key, and every key that collides with the logger's own `msg`, `level` or `time`. Code that doesn't build is refused with exit code 2 instead of being called clean.**
+**A Claude Code skill and Go CLI for Go teams whose JSON logs go to Elasticsearch, OpenSearch or another store that fixes a field's type from the first value it sees. `logclash` reads your Go source with `go/types` and finds every key that `log/slog`, `go.uber.org/zap` or `github.com/go-logr/logr` code logs as a string in one place and a number, bool or object in another, every key that is both a value and the parent of a dotted or grouped key, and every key that collides with the logger's own `msg`, `level` or `time`. Code that doesn't build is refused with exit code 2 instead of being called clean.**
 
 When `"status"` is `200` in one log line and `"ok"` in another, the store maps the field from whichever line it indexes first. Lines with the other type fail with `mapper_parsing_exception` (or, with `ignore_malformed`, lose the field) and are missing from searches and dashboards. Nothing fails in the Go program. The same happens when `"user"` is an email string in one handler and a struct in another, or when one line has `"http": "ok"` and another has `"http.status": 503`. Linters such as `sloglint` and `loggercheck` check key names and key-value pairing in one call; they don't compare the type of a key across the code base.
 
@@ -33,7 +33,7 @@ Run it in the root of a Go module, the directory with `go.mod`:
 
     logclash ./...
 
-It runs `go list -export` on the packages, which compiles them like `go build` does but doesn't run them, then type-checks their source and follows every `slog` and `zap` call. Use `-C dir` to check another directory and `-fail` in CI.
+It runs `go list -export` on the packages, which compiles them like `go build` does but doesn't run them, then type-checks their source and follows every `slog`, `zap` and `logr` call. Use `-C dir` to check another directory and `-fail` in CI.
 
 ## Examples
 
@@ -156,7 +156,7 @@ Exit codes: 0 done, 1 with `-fail` when there are findings, 2 when nothing could
 |---|---|
 | Logged as two types | The same key path has values that end up as more than one of string, number, bool and object in JSON. Arrays count as their elements, as Elasticsearch treats them |
 | A value and an object | A key path holds a value in one place and is an object in another: a struct or map, `slog.Group`, `WithGroup`, `zap.Namespace`, `zap.Dict`, `zap.Object`, or the parent of a dotted key such as `"http.status"` |
-| Written by the logger and by hand | A top-level key named `time`, `level`, `msg` or `source` (slog), or `ts`, `level`, `msg`, `caller`, `stacktrace` or `logger` (zap's production config) |
+| Written by the logger and by hand | A top-level key named `time`, `level`, `msg` or `source` (slog), or `ts`, `level`, `msg`, `caller`, `stacktrace` or `logger` (zap's production config, also assumed for `logr` with `zapr`) |
 
 ### How it works out a value's JSON type
 
@@ -172,7 +172,7 @@ Exit codes: 0 done, 1 with `-fail` when there are findings, 2 when nothing could
 | `[]byte` | string (base64) | string (base64) |
 | `any`, other interfaces, `slog.Value`, `LogValuer`, `MarshalJSON` | not checked | not checked |
 
-`TestSlogKindsMatchRealOutput` and `TestZapKindsMatchRealOutput` log one key per row of this table through the real slog handler and the real zap encoder and compare the type in the output with the prediction.
+`github.com/go-logr/logr` (`Info`, `Error` and `WithValues`) delegates JSON encoding to its `LogSink`; `logclash` assumes the `zapr` sink (`github.com/go-logr/zapr`), which encodes values with `zap.Any` rules and resolves `logr.Marshaler` at run time (counted as not checked). `TestSlogKindsMatchRealOutput`, `TestZapKindsMatchRealOutput` and `TestLogrKindsMatchRealOutput` log one key per row of this table through the real loggers and compare the type in the output with the prediction.
 
 ### What it refuses
 
@@ -180,7 +180,7 @@ Each of these exits 2 with nothing on standard output, with and without `-fail` 
 
 - A package that doesn't build: a syntax error, a file cut off partway, a type error, garbage or binary data in a `.go` file, a missing import, or a dependency that doesn't compile. One broken package refuses the whole run; pass narrower patterns to check the rest.
 - A directory with no `go.mod`, an invalid `go.mod`, a missing directory, a file passed to `-C`, a pattern that matches nothing, or files all excluded by build constraints.
-- Code with no `slog` or `zap` calls it understands, or calls where no key has both a constant name and a value of known type.
+- Code with no `slog`, `zap` or `logr` calls it understands, or calls where no key has both a constant name and a value of known type.
 
 ## Limits
 
@@ -188,10 +188,10 @@ Each of these exits 2 with nothing on standard output, with and without `-fail` 
 - **One module per run.** Services that write to the same index need a run each, and clashes between them aren't found.
 - **Struct contents aren't compared.** A struct logged under `"user"` is an object; its fields aren't matched against `"user.id"` elsewhere.
 - **Logger prefixes.** `WithGroup` and `zap.Namespace` are followed through call chains and local or package variables. A logger stored in a struct field or passed as a parameter is assumed to have no prefix.
-- **Only direct calls.** Calls through an interface (a `Logger` interface in your code) and `logr` are not followed. Wrappers are found when they pass their own `...any` or `...zap.Field` parameter straight to a supported call.
+- **Only direct calls.** Calls through a custom `Logger` interface in your code are not followed. Wrappers are found when they pass their own `...any` or `...zap.Field` parameter straight to a supported call.
 - **Run-time types.** Values of interface type and types with `LogValue` or `MarshalJSON` methods are counted as not checked (`-v` lists them).
 - **Test files** (`_test.go`) aren't read.
-- **zap's time and duration encoders** are assumed to be the production defaults (numbers). Caddy and others change them.
+- **zap's time and duration encoders** are assumed to be the production defaults (numbers). Caddy and others change them. For `logr`, the `zapr` sink (`zap.Any` rules with zap's production encoder) is assumed; other sinks such as `slogr` or `stdr` may encode types differently.
 - **The go command must match.** `logclash` reads compiler export data, so it runs `go list` with the Go that built it (`GOTOOLCHAIN=local`). A module that needs a newer Go is refused with go's message; run `logclash` with that Go.
 - **Not tested** on Windows or macOS, with zap versions other than 1.28.0, with Go versions other than 1.22.12 and 1.27.4, against a running Elasticsearch or OpenSearch, through `go install ...@v0.1.0` (that needs the published repo), or in a live Claude Code session.
 
@@ -205,7 +205,7 @@ Each of these exits 2 with nothing on standard output, with and without `-fail` 
 
 **Does it run my program or send my code anywhere?** It doesn't run your program and has no network code. It runs `go list -export`, which compiles your packages and may download modules the way `go build` does.
 
-**Does it support zerolog, logrus or logr?** Not yet. `log/slog` and `go.uber.org/zap` (including `SugaredLogger`) are supported.
+**Does it support zerolog, logrus or logr?** `log/slog`, `go.uber.org/zap` (including `SugaredLogger`) and `github.com/go-logr/logr` (`Info`, `Error`, `WithValues`, assuming the `zapr` sink) are supported. zerolog and logrus are not yet supported.
 
 **How is this different from sloglint or loggercheck?** Those check each call: key naming, constant keys, attributes vs key-value pairs, odd argument counts. `logclash` compares every place a key is logged across the module and reports keys whose JSON type differs.
 

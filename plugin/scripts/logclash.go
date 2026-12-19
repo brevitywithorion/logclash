@@ -6,7 +6,8 @@
 // disagree.
 //
 // It reads Go source with go/types, through `go list -export`, and supports
-// log/slog and go.uber.org/zap, including wrapper functions that pass their
+// log/slog, go.uber.org/zap and github.com/go-logr/logr (assuming the zapr sink),
+// including wrapper functions that pass their
 // variadic arguments on to them. It uses only the standard library.
 //
 // Packages that don't build, patterns that match nothing, and code with no
@@ -68,7 +69,7 @@ type occurrence struct {
 	path   string // dotted key path, groups and namespaces included
 	kind   Kind
 	pos    token.Position
-	lib    string // "slog" or "zap"
+	lib    string // "slog", "zap" or "logr"
 	text   string // short source text
 	note   string // extra detail, such as a zap encoder assumption
 	parent string // set when this occurrence only makes path an object: the child path
@@ -93,11 +94,13 @@ const (
 	formSlogAttrs
 	formZapFields
 	formSugarKV
+	formLogrKV
 )
 
 const (
 	slogPkg = "log/slog"
 	zapPkg  = "go.uber.org/zap"
+	logrPkg = "github.com/go-logr/logr"
 )
 
 // builtinSpecs lists the log calls logclash understands, by types.Func.FullName.
@@ -126,12 +129,17 @@ func init() {
 	builtinSpecs["(*"+zapPkg+".Logger).With"] = callSpec{form: formZapFields, start: 0, lib: "zap"}
 	builtinSpecs["(*"+zapPkg+".SugaredLogger).Logw"] = callSpec{form: formSugarKV, start: 2, lib: "zap"}
 	builtinSpecs["(*"+zapPkg+".SugaredLogger).With"] = callSpec{form: formSugarKV, start: 0, lib: "zap"}
+
+	builtinSpecs["("+logrPkg+".Logger).Info"] = callSpec{form: formLogrKV, start: 1, lib: "logr"}
+	builtinSpecs["("+logrPkg+".Logger).Error"] = callSpec{form: formLogrKV, start: 2, lib: "logr"}
+	builtinSpecs["("+logrPkg+".Logger).WithValues"] = callSpec{form: formLogrKV, start: 0, lib: "logr"}
 }
 
 // Keys the default handlers and encoders write themselves.
 var builtinKeys = map[string]map[string]bool{
 	"slog": {"time": true, "level": true, "msg": true, "source": true},
 	"zap":  {"ts": true, "level": true, "msg": true, "caller": true, "stacktrace": true, "logger": true},
+	"logr": {"ts": true, "level": true, "msg": true, "caller": true, "stacktrace": true, "logger": true},
 }
 
 type refusal struct{ msg string }
@@ -155,7 +163,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: logclash [-fail] [-v] [-json] [-C dir] [-tags tags] [packages]")
-		fmt.Fprintln(stderr, "Finds log keys logged with different JSON types (log/slog and go.uber.org/zap).")
+		fmt.Fprintln(stderr, "Finds log keys logged with different JSON types (log/slog, go.uber.org/zap and logr).")
 		fmt.Fprintln(stderr, "packages defaults to ./... . Exit codes: 0 done, 1 findings with -fail, 2 nothing could be checked.")
 		fs.PrintDefaults()
 	}
@@ -367,7 +375,7 @@ func analyze(dir, tags string, patterns []string) (*result, error) {
 		a.walk(cp)
 	}
 	if totalCalls(a.calls) == 0 {
-		return nil, refuse("found no log/slog or go.uber.org/zap log calls in %d package(s), so there was nothing to compare", len(checked))
+		return nil, refuse("found no log/slog, go.uber.org/zap or logr log calls in %d package(s), so there was nothing to compare", len(checked))
 	}
 	sort.Strings(a.wrappers)
 	return &result{
@@ -819,6 +827,11 @@ func (a *analyzer) walk(cp *checkedPackage) {
 				a.zapFields(args, prefix, via)
 			case formSugarKV:
 				a.sugarKV(args, prefix, via)
+			case formLogrKV:
+				if spec.via == "" && fn.Name() == "Error" && len(call.Args) >= 1 {
+					a.logrError(call.Args[0], prefix, via)
+				}
+				a.logrKV(args, prefix, via)
 			}
 			return true
 		})
@@ -1107,6 +1120,8 @@ func hasMethod(t types.Type, name string) bool {
 			return sig.Params().Len() == 0 && sig.Results().Len() == 1 && isNamed(sig.Results().At(0).Type(), slogPkg, "Value")
 		case "MarshalLogObject", "MarshalLogArray":
 			return sig.Params().Len() == 1 && sig.Results().Len() == 1
+		case "MarshalLog":
+			return sig.Params().Len() == 0 && sig.Results().Len() == 1
 		}
 		return true
 	}
@@ -1424,6 +1439,84 @@ func zapAnyKind(t types.Type) (Kind, string) {
 	return jsonKind(t, false)
 }
 
+func (a *analyzer) logrError(errExpr ast.Expr, prefix, via string) {
+	t := a.typeOf(errExpr)
+	if t == nil {
+		return
+	}
+	if b, ok := types.Unalias(t).(*types.Basic); ok && b.Kind() == types.UntypedNil {
+		return
+	}
+	a.add(occurrence{
+		path: join(prefix, "error"),
+		kind: kString,
+		pos:  a.pos(errExpr.Pos()),
+		lib:  "logr",
+		text: via + ": Error(" + a.exprText(errExpr) + ", ...)",
+		note: "error, logged as its message",
+	})
+}
+
+// logrKV reads logr.Logger's alternating key-value pairs. Because logr's
+// JSON representation depends on the configured LogSink, values are typed
+// with zapr's rules (logr.Marshaler resolved at run time, otherwise zap.Any).
+func (a *analyzer) logrKV(args []ast.Expr, prefix, via string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		t := a.typeOf(arg)
+		if t == nil {
+			a.skip(arg.Pos(), "argument has no type information")
+			return
+		}
+		if isString(t) || isUntypedString(t) {
+			if i+1 >= len(args) {
+				a.skip(arg.Pos(), "key with no value")
+				return
+			}
+			val := args[i+1]
+			i++
+			key, isConst := constString(a.cur.info, arg)
+			if !isConst {
+				a.skip(arg.Pos(), "key is not a constant string")
+				continue
+			}
+			vt := a.typeOf(val)
+			text := via + ": " + fmt.Sprintf("%q, %s (%s)", key, a.exprText(val), a.typeText(vt))
+			path := join(prefix, key)
+			if prefix == "" && builtinKeys["logr"][key] {
+				a.add(occurrence{path: path, kind: kUnknown, pos: a.pos(arg.Pos()), lib: "logr", text: text, note: "builtin"})
+			}
+			k, note := logrKind(vt)
+			if k == kUnknown {
+				a.skip(val.Pos(), "value of type "+a.typeText(vt)+" ("+note+")")
+				continue
+			}
+			a.add(occurrence{path: path, kind: k, pos: a.pos(arg.Pos()), lib: "logr", text: text, note: note})
+			continue
+		}
+		if _, isIface := t.Underlying().(*types.Interface); isIface {
+			a.skip(arg.Pos(), "argument of interface type in a key position; keys and values after it can't be paired")
+			return
+		}
+		a.skip(arg.Pos(), "argument in a key position is not a string")
+		return
+	}
+}
+
+// logrKind returns the kind a logr sink writes for a value of type t,
+// assuming the zapr sink (logr.Marshaler resolved at run time, otherwise
+// zap.Any rules).
+func logrKind(t types.Type) (Kind, string) {
+	if t == nil {
+		return kUnknown, "no type information"
+	}
+	t = types.Unalias(t)
+	if hasMethod(t, "MarshalLog") {
+		return kUnknown, "MarshalLog method, resolved at run time"
+	}
+	return zapAnyKind(t)
+}
+
 // finding is one key path logged with more than one kind, or a key the
 // handler writes itself.
 type finding struct {
@@ -1502,13 +1595,13 @@ func report(w io.Writer, label string, r *result, findings []finding, verbose bo
 		}
 	}
 	var libs []string
-	for _, lib := range []string{"slog", "zap"} {
+	for _, lib := range []string{"slog", "zap", "logr"} {
 		if n := r.calls[lib]; n > 0 {
 			libs = append(libs, plural(n, lib+" call", lib+" calls"))
 		}
 	}
 	fmt.Fprintf(w, "logclash: %s\n", label)
-	fmt.Fprintf(w, "  %s, %s, %s under %s\n", plural(r.packages, "package", "packages"), strings.Join(libs, " and "),
+	fmt.Fprintf(w, "  %s, %s, %s under %s\n", plural(r.packages, "package", "packages"), joinAnd(libs),
 		plural(countTyped(r.occs), "typed value", "typed values"), plural(len(keys), "key", "keys"))
 	if len(r.wrappers) > 0 {
 		fmt.Fprintf(w, "  wrappers followed: %s\n", strings.Join(r.wrappers, ", "))
@@ -1568,15 +1661,21 @@ func printFinding(w io.Writer, r *result, f finding) {
 			places = fmt.Sprintf("%d places", len(occ))
 		}
 		writer := "log/slog's handlers"
-		if f.lib == "zap" {
+		switch f.lib {
+		case "zap":
 			writer = "zap's JSON encoder"
+		case "logr":
+			writer = "zap's JSON encoder (via zapr)"
 		}
 		fmt.Fprintf(w, "%q is written by %s and also logged by hand in %s\n", f.path, writer, places)
 		printOccs(w, r, "", occ)
-		if f.lib == "slog" {
+		switch f.lib {
+		case "slog":
 			fmt.Fprintf(w, "  With the default slog handlers the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with slog.Group.\n", f.path)
-		} else {
+		case "zap":
 			fmt.Fprintf(w, "  With zap's production encoder config the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with zap.Namespace or zap.Dict.\n", f.path)
+		case "logr":
+			fmt.Fprintf(w, "  With the zapr sink and zap's production encoder config the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key.\n", f.path)
 		}
 		return
 	}

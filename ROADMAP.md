@@ -2,7 +2,6 @@
 
 ## Next
 - zerolog and logrus support
-- `logr` calls (`logger.Info(msg, kv...)`), as used by Kubernetes controllers
 - Compare struct fields (with `json` tags) against dotted keys elsewhere, so a struct under `"user"` and `"user.id"` as a string are found
 - Follow loggers stored in struct fields when every assignment to the field adds the same group
 - Read `_test.go` files on request
